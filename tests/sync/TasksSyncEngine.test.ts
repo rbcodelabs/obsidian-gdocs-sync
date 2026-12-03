@@ -447,6 +447,67 @@ describe('TasksSyncEngine — cold metadata cache on vault start', () => {
   });
 });
 
+describe('TasksSyncEngine — restart and concurrency never duplicate', () => {
+  const linked = (id = 'T1') => ({
+    [FM.id]: id,
+    [FM.listId]: 'L1',
+    [FM.listName]: 'Personal',
+    [FM.title]: 'Buy milk',
+    [FM.completed]: false,
+    [FM.position]: '',
+    [FM.updated]: '2026-08-02T10:00:00.000Z',
+    [FM.deleted]: false,
+  });
+
+  it('a fresh engine (empty maps) with an empty metadata cache reuses the note and calls no insertTask', async () => {
+    const insertTask = vi.fn();
+    const { engine, api, vault, setColdCache } = makeEngine({
+      listTasks: vi.fn().mockResolvedValue([task()]),
+      insertTask,
+    });
+    vault._files.set('Google Tasks/reschedule w- Sophia.md', serializeFM(linked(), 'body'));
+    setColdCache(true);
+    const createSpy = vi.spyOn(vault, 'create');
+
+    await engine.importAllLists();
+    await engine.poll();
+
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(insertTask).not.toHaveBeenCalled();
+    expect(api.insertTask).not.toHaveBeenCalled();
+    expect(vault._files.size).toBe(1);
+  });
+
+  it('repeated restarts (new engine each time) leave exactly one note per task id', async () => {
+    const vaultHolder = makeEngine({ listTasks: vi.fn().mockResolvedValue([task()]) });
+    await vaultHolder.engine.importAllLists();
+    expect(vaultHolder.vault._files.size).toBe(1);
+
+    for (let i = 0; i < 3; i++) {
+      vaultHolder.setColdCache(true);
+      const app = vaultHolder.plugin.app as { vault: unknown; metadataCache: unknown; fileManager: unknown };
+      const restarted = new TasksSyncEngine(
+        { ...vaultHolder.plugin, app: { ...app, metadataCache: { getFileCache: () => null } } } as never,
+        { ...makeApi(), listTasks: vi.fn().mockResolvedValue([task()]) } as never,
+        {} as never,
+        new FileWatcher(vaultHolder.plugin as never),
+      );
+      await restarted.importAllLists();
+    }
+    expect(vaultHolder.vault._files.size).toBe(1);
+  });
+
+  it('overlapping importAllLists passes create only one note for the same task', async () => {
+    const { engine, vault } = makeEngine({ listTasks: vi.fn().mockResolvedValue([task()]) });
+    const createSpy = vi.spyOn(vault, 'create');
+
+    await Promise.all([engine.importAllLists(), engine.importAllLists(), engine.poll()]);
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(vault._files.size).toBe(1);
+  });
+});
+
 describe('TasksSyncEngine — local delete → remote delete', () => {
   it('deletes the remote task when its note is deleted in the vault', async () => {
     const deleteTask = vi.fn().mockResolvedValue(undefined);
