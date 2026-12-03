@@ -133,6 +133,12 @@ export class TasksSyncEngine {
   // Dedup concurrent syncs of the same note/task.
   private syncQueue: Map<string, Promise<void>> = new Map();
 
+  // Remote task ids currently being upserted. Two overlapping passes (initial
+  // import + a reconnect-triggered start, or an import + a poll) would both miss
+  // the id → path lookup for a not-yet-created note and both create it. Later
+  // callers queue behind the in-flight one, then re-resolve and find its note.
+  private upsertsInFlight: Map<string, Promise<unknown>> = new Map();
+
   // Avoid spamming the reconnect notice on every failed poll.
   private scopeErrorNotified = false;
   private handlersRegistered = false;
@@ -336,6 +342,25 @@ export class TasksSyncEngine {
    * Returns what happened so callers can count.
    */
   private async upsertTaskNote(
+    task: GoogleTask,
+    list: GoogleTaskList,
+  ): Promise<'created' | 'updated' | 'unchanged'> {
+    // Wait for any in-flight upsert of the same task, then run ours.
+    let previous = this.upsertsInFlight.get(task.id);
+    while (previous) {
+      await previous.catch(() => undefined);
+      previous = this.upsertsInFlight.get(task.id);
+    }
+    const run = this.upsertTaskNoteUnlocked(task, list);
+    this.upsertsInFlight.set(task.id, run);
+    try {
+      return await run;
+    } finally {
+      if (this.upsertsInFlight.get(task.id) === run) this.upsertsInFlight.delete(task.id);
+    }
+  }
+
+  private async upsertTaskNoteUnlocked(
     task: GoogleTask,
     list: GoogleTaskList,
   ): Promise<'created' | 'updated' | 'unchanged'> {
